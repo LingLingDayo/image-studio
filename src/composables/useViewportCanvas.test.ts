@@ -158,4 +158,69 @@ describe('useViewportCanvas (useViewportCanvas.ts)', () => {
       isDragging: true
     });
   });
+
+  it('在画布上触发 pointerdown 并阻止默认行为时，会主动清除外部按钮残留焦点', () => {
+    const dummyRef = ref<HTMLElement | null>(null);
+    const canvas = useViewportCanvas(dummyRef);
+    const panel = document.createElement('div');
+    const button = document.createElement('button');
+    panel.appendChild(button);
+    document.body.appendChild(panel);
+
+    try {
+      button.focus();
+      expect(document.activeElement).toBe(button);
+
+      const down = new PointerEvent('pointerdown', {
+        pointerId: 3,
+        pointerType: 'mouse',
+        button: 0,
+        clientX: 50,
+        clientY: 50,
+        bubbles: true,
+        cancelable: true
+      });
+      Object.defineProperty(down, 'currentTarget', { value: panel });
+      Object.defineProperty(down, 'target', { value: panel });
+
+      canvas.handlePointerDown(down);
+      expect(down.defaultPrevented).toBe(true);
+      expect(document.activeElement).not.toBe(button);
+
+      window.dispatchEvent(new PointerEvent('pointerup', {
+        pointerId: 3,
+        pointerType: 'mouse',
+        button: 0,
+        bubbles: true
+      }));
+
+      // 若点击目标位于当前聚焦元素内部，则不应误失焦
+      const input = document.createElement('input');
+      panel.appendChild(input);
+      input.focus();
+      const inputDown = new PointerEvent('pointerdown', {
+        pointerId: 4,
+        pointerType: 'mouse',
+        button: 0,
+        clientX: 60,
+        clientY: 60,
+        bubbles: true,
+        cancelable: true
+      });
+      Object.defineProperty(inputDown, 'currentTarget', { value: panel });
+      Object.defineProperty(inputDown, 'target', { value: input });
+
+      canvas.handlePointerDown(inputDown);
+      expect(document.activeElement).toBe(input);
+
+      window.dispatchEvent(new PointerEvent('pointerup', {
+        pointerId: 4,
+        pointerType: 'mouse',
+        button: 0,
+        bubbles: true
+      }));
+    } finally {
+      panel.remove();
+    }
+  });
 });

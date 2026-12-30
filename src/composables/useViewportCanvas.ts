@@ -144,7 +144,20 @@ export function useViewportCanvas(panelRef: Ref<HTMLElement | null>, options: Vi
   function handlePointerDown(e: PointerEvent) {
     if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
     if (activePointerId !== null && e.pointerId !== activePointerId) return;
-    if (e.cancelable) e.preventDefault();
+    if (e.cancelable) {
+      e.preventDefault();
+      // preventDefault 会抑制浏览器默认的焦点转移，需主动失焦以保持与原生点击空白处一致
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        active !== document.body &&
+        active !== document.documentElement &&
+        active !== e.target &&
+        !(e.target instanceof Node && active.contains(e.target))
+      ) {
+        active.blur();
+      }
+    }
 
     beginDrag(e.clientX, e.clientY);
     activePointerId = e.pointerId;

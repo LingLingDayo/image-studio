@@ -1135,4 +1135,54 @@ describe('UiImageViewer (src/components/ui/UiImageViewer.vue)', () => {
     app.unmount();
     host.remove();
   });
+
+  it('鼠标按下顶部操作栏按钮时阻止夺取焦点并释放旧焦点，且点击画布可清除键盘聚焦的按钮', async () => {
+    const { host, app } = mountViewer(() => h(UiImageViewer, {
+      images: ['https://example.com/1.png', 'https://example.com/2.png'],
+      showFavorite: true,
+      showDownload: true,
+      showDelete: true
+    }));
+    await nextTick();
+
+    const panel = host.querySelector('.modal-image-panel') as HTMLElement;
+    const favBtn = host.querySelector('.viewer-action-btn.btn-favorite') as HTMLButtonElement;
+    const downloadBtn = host.querySelector('.viewer-action-btn.btn-download') as HTMLButtonElement;
+
+    // 模拟鼠标左键按下收藏按钮：应阻止默认聚焦行为并清除旧焦点，且仍保留后续 click 触发能力
+    downloadBtn.focus();
+    expect(document.activeElement).toBe(downloadBtn);
+    const mousedown = new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true });
+    favBtn.dispatchEvent(mousedown);
+    expect(mousedown.defaultPrevented).toBe(true);
+    expect(document.activeElement).not.toBe(downloadBtn);
+    expect(document.activeElement).not.toBe(favBtn);
+
+    // 模拟点击子图标 SVG 同样应阻止夺取焦点
+    const iconSvg = favBtn.querySelector('svg') as SVGElement;
+    const iconDown = new MouseEvent('mousedown', { button: 0, bubbles: true, cancelable: true });
+    iconSvg.dispatchEvent(iconDown);
+    expect(iconDown.defaultPrevented).toBe(true);
+
+    // 鼠标右键点击按钮不拦截
+    const rightDown = new MouseEvent('mousedown', { button: 2, bubbles: true, cancelable: true });
+    favBtn.dispatchEvent(rightDown);
+    expect(rightDown.defaultPrevented).toBe(false);
+
+    // 键盘 Tab 聚焦收藏按钮后，点击画布空白区域应主动清除残留焦点
+    favBtn.focus();
+    expect(document.activeElement).toBe(favBtn);
+    panel.dispatchEvent(new PointerEvent('pointerdown', {
+      pointerId: 91, pointerType: 'mouse', button: 0,
+      clientX: 120, clientY: 120, bubbles: true, cancelable: true
+    }));
+    window.dispatchEvent(new PointerEvent('pointerup', {
+      pointerId: 91, pointerType: 'mouse', button: 0, bubbles: true
+    }));
+    await nextTick();
+    expect(document.activeElement).not.toBe(favBtn);
+
+    app.unmount();
+    host.remove();
+  });
 });

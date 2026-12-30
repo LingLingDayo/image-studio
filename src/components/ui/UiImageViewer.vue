@@ -402,6 +402,18 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   );
 }
 
+// 鼠标点击查看器按钮时不夺取焦点，避免后续按方向键切图时残留焦点被浏览器提升为 :focus-visible 描边；
+// 键盘 Tab 聚焦与 Enter/Space 激活不受影响。
+function handleControlMouseDownCapture(e: MouseEvent) {
+  if (e.button !== 0 && e.button !== 1) return;
+  if (!(e.target instanceof Element) || !e.target.closest('button')) return;
+  e.preventDefault();
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active !== document.body && active !== document.documentElement) {
+    active.blur();
+  }
+}
+
 watch(
   [() => currentActiveItem.value?.id, () => currentActiveItem.value?.url, activeFullscreen],
   () => closeContextMenu()
@@ -549,6 +561,7 @@ defineExpose({
     :class="{ 'is-dragging': currentIsDragging, 'is-fullscreen': activeFullscreen }"
     @wheel.prevent="onWheel"
     @pointerdown="onPointerDown"
+    @mousedown.capture="handleControlMouseDownCapture"
     @mousedown="onMouseDown"
     @dblclick="onDoubleClick"
     @mouseenter="handleMouseEnter"
