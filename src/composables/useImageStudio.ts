@@ -29,6 +29,12 @@ import {
   type ImageSizeState
 } from '@/utils/imageSize';
 import { splitPromptBatches } from '@/utils/promptBatches';
+import {
+  loadStudioDraftReferenceImages,
+  loadStudioDraftSettings,
+  saveStudioDraftReferenceImages,
+  saveStudioDraftSettings
+} from '@/core/storage/studioDraft';
 
 export function useImageStudio() {
   const configStore = useConfigStore();
@@ -36,8 +42,14 @@ export function useImageStudio() {
   const taskStore = useTaskStore();
   const galleryStore = useGalleryStore();
 
-  const prompt = ref<string>('');
+  const defaults = modelStore.activeModel.defaultParams;
+  const draft = loadStudioDraftSettings();
+
+  const prompt = ref<string>(draft?.prompt ?? '');
   const referenceImages = ref<TaskReferenceImage[]>([]);
+  let refMutationVersion = 0;
+  // 记录从草稿异步恢复的首张参考图，避免回填其元数据时覆盖已持久化的尺寸设定。
+  let restoredPrimaryRefId: string | null = null;
 
   // 首张参考图的比例与物理尺寸（同参考图选项绑定首张参考图）
   const primaryReferenceRatio = computed<string | null>(() => {
@@ -55,6 +67,7 @@ export function useImageStudio() {
 
   // 当首张参考图比例变化（如异步加载完成、或首图被删除切换至下一张）时，实时更新尺寸
   watch(primaryReferenceRatio, (newRatio) => {
+    if (restoredPrimaryRefId && referenceImages.value[0]?.id === restoredPrimaryRefId) return;
     if (isReferenceRatio(sizeState.aspectRatio)) {
       Object.assign(
         sizeState,
@@ -63,12 +76,25 @@ export function useImageStudio() {
     }
   });
 
-  const sizeState = reactive<ImageSizeState>(hydrateImageSizeFromSettings(modelStore.activeModel.defaultParams));
-  let hasManualSize = modelStore.activeModel.defaultParams.size !== 'auto';
+  const defaultSizeState = hydrateImageSizeFromSettings(defaults);
+  const hasDraftSizePair = draft !== null && draft.sizeWidth !== undefined && draft.sizeHeight !== undefined;
+  const initialSizeState: ImageSizeState = {
+    resolution: draft?.resolution ?? defaultSizeState.resolution,
+    aspectRatio: draft?.aspectRatio ?? defaultSizeState.aspectRatio,
+    width: hasDraftSizePair ? (draft.sizeWidth ?? null) : defaultSizeState.width,
+    height: hasDraftSizePair ? (draft.sizeHeight ?? null) : defaultSizeState.height
+  };
+  const sizeState = reactive<ImageSizeState>(initialSizeState);
+  const hasManualSize = ref<boolean>(
+    initialSizeState.width !== null && initialSizeState.height !== null
+      ? (draft?.hasManualSize ?? defaults.size !== 'auto')
+      : false
+  );
   const resolution = computed({
     get: () => sizeState.resolution,
     set: (value: ResolutionTier) => {
-      hasManualSize = false;
+      restoredPrimaryRefId = null;
+      hasManualSize.value = false;
       Object.assign(sizeState, applyResolutionChange(sizeState, value, primaryReferenceRatio.value, primaryReferenceDims.value));
       fitDerivedSize();
     }
@@ -76,7 +102,8 @@ export function useImageStudio() {
   const aspectRatio = computed({
     get: () => sizeState.aspectRatio,
     set: (value: string) => {
-      hasManualSize = false;
+      restoredPrimaryRefId = null;
+      hasManualSize.value = false;
       Object.assign(sizeState, applyAspectRatioChange(sizeState, value, primaryReferenceRatio.value, primaryReferenceDims.value));
       fitDerivedSize();
     }
@@ -84,31 +111,65 @@ export function useImageStudio() {
   const sizeWidth = computed({
     get: () => sizeState.width,
     set: (value: number | null) => {
-      hasManualSize = value !== null;
+      restoredPrimaryRefId = null;
+      hasManualSize.value = value !== null;
       Object.assign(sizeState, applyWidthChange(sizeState, value, primaryReferenceRatio.value));
     }
   });
   const sizeHeight = computed({
     get: () => sizeState.height,
     set: (value: number | null) => {
-      hasManualSize = value !== null;
+      restoredPrimaryRefId = null;
+      hasManualSize.value = value !== null;
       Object.assign(sizeState, applyHeightChange(sizeState, value, primaryReferenceRatio.value));
     }
   });
-  const quality = ref<ModelQuality>(modelStore.activeModel.defaultParams.quality);
-  const format = ref<ModelFormat>(modelStore.activeModel.defaultParams.format);
-  const transparent = ref<boolean>(modelStore.activeModel.defaultParams.transparent);
-  const moderation = ref<ModelModeration>(modelStore.activeModel.defaultParams.moderation ?? 'low');
-  const count = ref<number>(modelStore.activeModel.defaultParams.count);
+  const quality = ref<ModelQuality>(draft?.quality ?? defaults.quality);
+  const format = ref<ModelFormat>(draft?.format ?? defaults.format);
+  const transparent = ref<boolean>(draft?.transparent ?? defaults.transparent);
+  const moderation = ref<ModelModeration>(draft?.moderation ?? defaults.moderation ?? 'low');
+  const count = ref<number>(draft?.count ?? defaults.count);
 
-  const outputCompression = ref<number | undefined>(modelStore.activeModel.defaultParams.outputCompression);
-  const frameCount = ref<number | undefined>(modelStore.activeModel.defaultParams.frameCount);
-  const frameDurationMs = ref<number | undefined>(modelStore.activeModel.defaultParams.frameDurationMs);
+  const outputCompression = ref<number | undefined>(
+    draft?.outputCompression !== undefined ? draft.outputCompression : defaults.outputCompression
+  );
+  const frameCount = ref<number | undefined>(
+    draft?.frameCount !== undefined ? draft.frameCount : defaults.frameCount
+  );
+  const frameDurationMs = ref<number | undefined>(
+    draft?.frameDurationMs !== undefined ? draft.frameDurationMs : defaults.frameDurationMs
+  );
   let isSyncingSettings = false;
   let isRestoringSettings = false;
+  let isDisposed = false;
+
+  function persistDraftSettings() {
+    if (isRestoringSettings || isDisposed) return;
+    saveStudioDraftSettings({
+      prompt: prompt.value,
+      resolution: sizeState.resolution,
+      aspectRatio: sizeState.aspectRatio,
+      sizeWidth: sizeState.width,
+      sizeHeight: sizeState.height,
+      hasManualSize: hasManualSize.value,
+      quality: quality.value,
+      format: format.value,
+      transparent: transparent.value,
+      moderation: moderation.value,
+      outputCompression: outputCompression.value,
+      frameCount: frameCount.value,
+      frameDurationMs: frameDurationMs.value,
+      count: count.value
+    });
+  }
+
+  function persistReferenceImages() {
+    if (isRestoringSettings || isDisposed) return;
+    void saveStudioDraftReferenceImages(referenceImages.value);
+  }
 
   function fitDerivedSize() {
-    if (hasManualSize || sizeState.width === null || sizeState.height === null) return;
+    if (hasManualSize.value || sizeState.width === null || sizeState.height === null) return;
     const fitted = fitModelGeneratedSize(modelStore.activeModel, `${sizeState.width}x${sizeState.height}`, format.value);
     const dimensions = fitted === 'auto' ? null : fitted.split('x').map(Number);
     sizeState.width = dimensions?.[0] ?? null;
@@ -130,7 +191,7 @@ export function useImageStudio() {
       if (next.size !== current.size || next.resolution !== current.resolution || next.aspectRatio !== current.aspectRatio) {
         const nextSize = next.size === current.size ? 'auto' : next.size;
         Object.assign(sizeState, hydrateImageSizeFromSettings({ ...next, size: nextSize }));
-        hasManualSize = nextSize !== 'auto';
+        hasManualSize.value = nextSize !== 'auto';
       }
       quality.value = next.quality;
       format.value = next.format;
@@ -146,17 +207,39 @@ export function useImageStudio() {
     }
   }
 
+  // 若本地草稿含旧模型或越界值，初始化时按当前模型能力立即归一化。
+  if (draft !== null) {
+    syncModelSettings();
+  }
+
   watch([
     () => modelStore.activeModel, () => referenceImages.value.length, quality, format, transparent, moderation,
     count, outputCompression, frameCount, frameDurationMs
   ], syncModelSettings, { flush: 'sync', deep: true });
+
+  watch([
+    prompt,
+    () => sizeState.resolution,
+    () => sizeState.aspectRatio,
+    () => sizeState.width,
+    () => sizeState.height,
+    hasManualSize,
+    quality,
+    format,
+    transparent,
+    moderation,
+    outputCompression,
+    frameCount,
+    frameDurationMs,
+    count
+  ], persistDraftSettings, { flush: 'sync' });
 
   const isGenerating = computed(() => taskStore.isGenerating);
   const elapsedTime = computed(() => taskStore.currentElapsedTime);
   const progress = computed(() => taskStore.currentProgress);
   const errorMessage = computed(() => taskStore.lastError);
 
-  function createReferenceImage(file: File, metadata?: TaskReferenceImage): TaskReferenceImage {
+  function createReferenceImage(file: File, metadata?: Partial<TaskReferenceImage>): TaskReferenceImage {
     const retainedFile = markRaw(toRaw(file));
     return reactive<TaskReferenceImage>({
       ...metadata,
@@ -169,23 +252,35 @@ export function useImageStudio() {
   function updateReferenceDimensions(img: TaskReferenceImage) {
     calculateImageDimensions(img.previewUrl)
       .then((dims) => {
+        if (isDisposed || !referenceImages.value.some((entry) => entry.id === img.id)) return;
         img.width = dims.width;
         img.height = dims.height;
         img.ratio = dims.ratioStr;
-        if (isReferenceRatio(sizeState.aspectRatio) && referenceImages.value[0]?.id === img.id) {
+        if (
+          isReferenceRatio(sizeState.aspectRatio) &&
+          referenceImages.value[0]?.id === img.id &&
+          img.id !== restoredPrimaryRefId
+        ) {
           Object.assign(sizeState, applyAspectRatioChange(sizeState, sizeState.aspectRatio, dims.ratioStr, dims));
         }
+        persistReferenceImages();
       })
       .catch(() => {});
   }
 
   function addReferenceImages(files: FileList | File[]) {
+    let added = false;
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       if (!file.type.startsWith('image/')) continue;
       const img = createReferenceImage(file);
       referenceImages.value.push(img);
       updateReferenceDimensions(img);
+      added = true;
+    }
+    if (added) {
+      refMutationVersion += 1;
+      persistReferenceImages();
     }
   }
 
@@ -239,27 +334,56 @@ export function useImageStudio() {
   function removeReferenceImage(id: string) {
     const idx = referenceImages.value.findIndex((img) => img.id === id);
     if (idx !== -1) {
+      refMutationVersion += 1;
+      if (id === restoredPrimaryRefId) restoredPrimaryRefId = null;
       URL.revokeObjectURL(referenceImages.value[idx].previewUrl);
       referenceImages.value.splice(idx, 1);
       if (isReferenceRatio(sizeState.aspectRatio)) {
         Object.assign(sizeState, applyAspectRatioChange(sizeState, sizeState.aspectRatio, primaryReferenceRatio.value));
       }
+      persistReferenceImages();
     }
   }
 
-  function clearReferenceImages() {
+  function clearReferenceImages(options?: { persist?: boolean }) {
+    const shouldPersist = options?.persist !== false && !isDisposed;
+    if (shouldPersist) refMutationVersion += 1;
+    restoredPrimaryRefId = null;
     referenceImages.value.forEach((img) => URL.revokeObjectURL(img.previewUrl));
     referenceImages.value = [];
     if (isReferenceRatio(sizeState.aspectRatio)) {
       Object.assign(sizeState, applyAspectRatioChange(sizeState, sizeState.aspectRatio, null));
     }
+    if (shouldPersist) {
+      persistReferenceImages();
+    }
   }
 
-  let isDisposed = false;
+  async function restoreReferenceImages(): Promise<void> {
+    const startVersion = refMutationVersion;
+    const restored = await loadStudioDraftReferenceImages();
+    // 作用域已销毁或用户在读取期间已修改参考图时，放弃旧草稿以免覆盖当前输入。
+    if (isDisposed || refMutationVersion !== startVersion || restored.length === 0) return;
+
+    const prepared = restored.map((item) => createReferenceImage(item.file, {
+      width: item.width,
+      height: item.height,
+      ratio: item.ratio
+    }));
+    restoredPrimaryRefId = prepared[0]?.id ?? null;
+    referenceImages.value = prepared;
+    for (const img of prepared) {
+      if (!img.ratio || !img.width || !img.height) {
+        updateReferenceDimensions(img);
+      }
+    }
+  }
+
   if (getCurrentScope()) {
     onScopeDispose(() => {
       isDisposed = true;
-      clearReferenceImages();
+      // 作用域销毁（页面关闭/卸载）仅释放预览 URL，不清空持久化草稿。
+      clearReferenceImages({ persist: false });
     });
   }
 
@@ -303,7 +427,7 @@ export function useImageStudio() {
         model: modelStore.activeModel.id,
         prompt: batchPrompt,
         type: isEditMode ? 'i2i' : 't2i',
-        size: hasManualSize
+        size: hasManualSize.value
           ? effectiveSize
           : fitModelGeneratedSize(modelStore.activeModel, effectiveSize, outputFormat),
         resolution: effectiveResolution,
@@ -409,11 +533,13 @@ export function useImageStudio() {
   }
 
   function setSizeAuto() {
-    hasManualSize = false;
+    restoredPrimaryRefId = null;
+    hasManualSize.value = false;
     Object.assign(sizeState, applySizeAuto(sizeState));
   }
 
   async function materializeImageSize() {
+    restoredPrimaryRefId = null;
     const firstRef = referenceImages.value[0];
     if (firstRef && (!firstRef.ratio || !firstRef.width || !firstRef.height)) {
       try {
@@ -425,7 +551,7 @@ export function useImageStudio() {
     }
     const refDims = firstRef?.width && firstRef?.height ? { width: firstRef.width, height: firstRef.height } : primaryReferenceDims.value;
     const refRatio = firstRef?.ratio || primaryReferenceRatio.value;
-    hasManualSize = false;
+    hasManualSize.value = false;
     Object.assign(sizeState, materializeSize(sizeState, refRatio, refDims));
     fitDerivedSize();
   }
@@ -458,14 +584,15 @@ export function useImageStudio() {
 
     isRestoringSettings = true;
     try {
-      clearReferenceImages();
+      refMutationVersion += 1;
+      clearReferenceImages({ persist: false });
       referenceImages.value = preparedRefs;
       for (const img of preparedRefs) {
         if (!img.ratio || !img.width || !img.height) updateReferenceDimensions(img);
       }
       if (source.model) modelStore.setActiveModel(source.model);
       Object.assign(sizeState, targetSize);
-      hasManualSize = targetSize.width !== null && targetSize.height !== null;
+      hasManualSize.value = targetSize.width !== null && targetSize.height !== null;
       prompt.value = source.prompt;
       if (targetQuality) quality.value = targetQuality;
       if (source.transparent !== undefined) transparent.value = source.transparent;
@@ -478,6 +605,8 @@ export function useImageStudio() {
     } finally {
       isRestoringSettings = false;
       syncModelSettings();
+      persistDraftSettings();
+      persistReferenceImages();
     }
   }
 
@@ -487,7 +616,9 @@ export function useImageStudio() {
       URL.revokeObjectURL(img.previewUrl);
       throw new Error('工作台已关闭，请重新打开后再操作');
     }
+    refMutationVersion += 1;
     referenceImages.value.push(img);
+    persistReferenceImages();
   }
 
   return {
@@ -514,6 +645,7 @@ export function useImageStudio() {
     addReferenceImages,
     removeReferenceImage,
     clearReferenceImages,
+    restoreReferenceImages,
     generate,
     retryTask,
     cancelTask,

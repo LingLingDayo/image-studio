@@ -73,6 +73,7 @@ const {
   addReferenceImages,
   removeReferenceImage,
   clearReferenceImages,
+  restoreReferenceImages,
   generate,
   retryTask,
   cancelTask,
@@ -89,7 +90,10 @@ function ensureImageServiceConfigured(): boolean {
 }
 
 onMounted(async () => {
-  await galleryStore.loadGallery();
+  await Promise.all([
+    galleryStore.loadGallery(),
+    restoreReferenceImages()
+  ]);
 });
 
 async function handleGenerate() {

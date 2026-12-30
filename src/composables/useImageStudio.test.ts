@@ -1030,3 +1030,215 @@ describe('生图参数按模型能力同步', () => {
     }
   });
 });
+
+describe('useImageStudio - 自动保存与重开恢复草稿', () => {
+  beforeEach(async () => {
+    const { clearStudioDraft } = await import('@/core/storage/studioDraft');
+    localStorage.clear();
+    await clearStudioDraft();
+    setActivePinia(createPinia());
+  });
+
+  afterEach(async () => {
+    const { clearStudioDraft } = await import('@/core/storage/studioDraft');
+    localStorage.clear();
+    await clearStudioDraft();
+    vi.restoreAllMocks();
+  });
+
+  it('退出销毁作用域后再重新创建工作台，可自动恢复提示词、尺寸、其他参数与参考图', async () => {
+    const { loadStudioDraftReferenceImages } = await import('@/core/storage/studioDraft');
+
+    const firstScope = effectScope();
+    const firstStudio = firstScope.run(() => useImageStudio())!;
+    useModelStore().setActiveModel('gpt-image-2.6-sunburst');
+
+    const refFile = new File(['ref-binary-data'], 'lighthouse.png', {
+      type: 'image/png',
+      lastModified: 1730000000000
+    });
+    firstStudio.addReferenceImages([refFile]);
+    await vi.waitFor(async () => {
+      const saved = await loadStudioDraftReferenceImages();
+      expect(saved).toHaveLength(1);
+      expect(saved[0].width).toBe(1024);
+      expect(saved[0].height).toBe(1024);
+      expect(saved[0].ratio).toBe('1:1');
+    });
+
+    firstStudio.prompt.value = '黄昏海边灯塔与纸船';
+    firstStudio.resolution.value = '2k';
+    firstStudio.aspectRatio.value = 'reference';
+    // 同参考图比例为 1:1，手改宽度为 1600 后锁定为 1600x1600（区别于 2K 自动推导的 2048x2048）
+    firstStudio.sizeWidth.value = 1600;
+    firstStudio.quality.value = 'high';
+    firstStudio.format.value = 'gif';
+    firstStudio.frameCount.value = 16;
+    firstStudio.frameDurationMs.value = 200;
+    firstStudio.transparent.value = false;
+    firstStudio.moderation.value = 'auto';
+    firstStudio.count.value = 3;
+
+    // 模拟退出页面：销毁作用域（只释放预览 URL，不得清空持久化草稿）
+    firstScope.stop();
+
+    // 模拟重新打开应用：重建 Pinia 与工作台
+    setActivePinia(createPinia());
+    const secondScope = effectScope();
+    const secondStudio = secondScope.run(() => useImageStudio())!;
+
+    expect(useModelStore().activeModelId).toBe('gpt-image-2.6-sunburst');
+    expect(secondStudio.prompt.value).toBe('黄昏海边灯塔与纸船');
+    expect(secondStudio.resolution.value).toBe('2k');
+    expect(secondStudio.aspectRatio.value).toBe('reference');
+    expect(secondStudio.sizeWidth.value).toBe(1600);
+    expect(secondStudio.sizeHeight.value).toBe(1600);
+    expect(secondStudio.quality.value).toBe('high');
+    expect(secondStudio.format.value).toBe('gif');
+    expect(secondStudio.frameCount.value).toBe(16);
+    expect(secondStudio.frameDurationMs.value).toBe(200);
+    expect(secondStudio.transparent.value).toBe(false);
+    expect(secondStudio.moderation.value).toBe('auto');
+    expect(secondStudio.count.value).toBe(3);
+
+    await secondStudio.restoreReferenceImages();
+    await nextTick();
+
+    expect(secondStudio.referenceImages.value).toHaveLength(1);
+    expect(secondStudio.referenceImages.value[0].file.name).toBe('lighthouse.png');
+    expect(await secondStudio.referenceImages.value[0].file.text()).toBe('ref-binary-data');
+    expect(secondStudio.referenceImages.value[0].previewUrl.startsWith('blob:')).toBe(true);
+    // 恢复同参考图时不得覆盖已保存的手动宽高 1600x1600
+    expect(secondStudio.sizeWidth.value).toBe(1600);
+    expect(secondStudio.sizeHeight.value).toBe(1600);
+
+    // 非锁定自由宽高、透明背景与输出压缩同样应在重开后保留
+    secondStudio.aspectRatio.value = 'auto';
+    secondStudio.sizeWidth.value = 1800;
+    secondStudio.sizeHeight.value = 1000;
+    secondStudio.transparent.value = true;
+    secondStudio.format.value = 'webp';
+    secondStudio.outputCompression.value = 82;
+    secondScope.stop();
+
+    setActivePinia(createPinia());
+    const thirdScope = effectScope();
+    const thirdStudio = thirdScope.run(() => useImageStudio())!;
+    expect(thirdStudio.aspectRatio.value).toBe('auto');
+    expect(thirdStudio.sizeWidth.value).toBe(1800);
+    expect(thirdStudio.sizeHeight.value).toBe(1000);
+    expect(thirdStudio.transparent.value).toBe(true);
+    expect(thirdStudio.format.value).toBe('webp');
+    expect(thirdStudio.outputCompression.value).toBe(82);
+    thirdScope.stop();
+  });
+
+  it('已保存为自动尺寸(null)且同参考图时，异步恢复参考图不会擅自填出具体宽高', async () => {
+    const { saveStudioDraftReferenceImages } = await import('@/core/storage/studioDraft');
+    const firstScope = effectScope();
+    const firstStudio = firstScope.run(() => useImageStudio())!;
+    firstStudio.resolution.value = '2k';
+    firstStudio.aspectRatio.value = 'reference';
+    firstStudio.setSizeAuto();
+
+    await saveStudioDraftReferenceImages([{
+      id: 'saved-ref',
+      file: new File(['auto-ref'], 'auto.png', { type: 'image/png' }),
+      previewUrl: '',
+      width: 1920,
+      height: 1080,
+      ratio: '16:9'
+    }]);
+    firstScope.stop();
+
+    setActivePinia(createPinia());
+    const secondScope = effectScope();
+    const secondStudio = secondScope.run(() => useImageStudio())!;
+    await secondStudio.restoreReferenceImages();
+    await nextTick();
+
+    expect(secondStudio.resolution.value).toBe('2k');
+    expect(secondStudio.aspectRatio.value).toBe('reference');
+    expect(secondStudio.sizeWidth.value).toBeNull();
+    expect(secondStudio.sizeHeight.value).toBeNull();
+    expect(secondStudio.referenceImages.value).toHaveLength(1);
+
+    secondScope.stop();
+  });
+
+  it('参考图异步恢复完成前若用户已手动添加新图，旧草稿不得覆盖当前列表', async () => {
+    const draftModule = await import('@/core/storage/studioDraft');
+    let resolveLoad!: (items: Awaited<ReturnType<typeof draftModule.loadStudioDraftReferenceImages>>) => void;
+    vi.spyOn(draftModule, 'loadStudioDraftReferenceImages').mockImplementation(
+      () => new Promise((resolve) => { resolveLoad = resolve; })
+    );
+
+    const scope = effectScope();
+    const studio = scope.run(() => useImageStudio())!;
+    const pendingRestore = studio.restoreReferenceImages();
+
+    const userFile = new File(['user-new'], 'new.png', { type: 'image/png' });
+    studio.addReferenceImages([userFile]);
+
+    resolveLoad([{
+      id: 'old',
+      file: new File(['old-draft'], 'old.png', { type: 'image/png' }),
+      previewUrl: '',
+      width: 512,
+      height: 512,
+      ratio: '1:1'
+    }]);
+    await pendingRestore;
+
+    expect(studio.referenceImages.value).toHaveLength(1);
+    expect(studio.referenceImages.value[0].file.name).toBe('new.png');
+    scope.stop();
+  });
+
+  it('App 重挂载时会自动恢复上次提示词与参考图缩略图', async () => {
+    const { saveStudioDraftReferenceImages, saveStudioDraftSettings } = await import('@/core/storage/studioDraft');
+    saveStudioDraftSettings({
+      prompt: '重开自动恢复提示词',
+      resolution: '1k',
+      aspectRatio: '16:9',
+      sizeWidth: 1024,
+      sizeHeight: 576,
+      hasManualSize: false,
+      quality: 'high',
+      format: 'png',
+      transparent: false,
+      moderation: 'low',
+      count: 2
+    });
+    await saveStudioDraftReferenceImages([{
+      id: 'app-ref',
+      file: new File(['app-bytes'], 'app-ref.png', { type: 'image/png' }),
+      previewUrl: '',
+      width: 1024,
+      height: 576,
+      ratio: '16:9'
+    }]);
+
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    vi.spyOn(useGalleryStore(), 'loadGallery').mockResolvedValue();
+    vi.spyOn(useModelStore(), 'refreshAvailableModels').mockResolvedValue();
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const app = createApp(App);
+    app.use(pinia);
+    app.mount(container);
+
+    try {
+      await nextTick();
+      expect(container.querySelector('textarea')?.value).toBe('重开自动恢复提示词');
+      await vi.waitFor(() => {
+        expect(container.querySelectorAll('.ref-thumbnail')).toHaveLength(1);
+      });
+    } finally {
+      app.unmount();
+      container.remove();
+    }
+  });
+});
